@@ -149,7 +149,41 @@ class EnhancedWordToMarkdownConverter:
         
         return content
     
-    def convert_with_pandoc(self, docx_path: str, output_path: str) -> Tuple[str, List[str]]:
+    def normalize_image_paths(
+        self, markdown_content: str, output_dir: Path, relative: bool = True
+    ) -> str:
+        """将 Markdown/HTML 中的本地图片路径按选项规范化为相对路径或绝对路径。"""
+        base_dir = Path(output_dir).resolve()
+
+        def _rewrite(raw_path: str) -> str:
+            cleaned = raw_path.strip()
+            if not cleaned or cleaned.startswith(("http://", "https://", "data:", "#")):
+                return raw_path
+            candidate = Path(cleaned)
+            if not candidate.is_absolute():
+                candidate = (base_dir / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            if relative:
+                return Path(os.path.relpath(candidate, base_dir)).as_posix()
+            return str(candidate)
+
+        markdown_content = re.sub(
+            r'(!\[[^\]]*\]\()([^)\r\n]+)(\))',
+            lambda m: f"{m.group(1)}{_rewrite(m.group(2))}{m.group(3)}",
+            markdown_content,
+        )
+        markdown_content = re.sub(
+            r'(<img\b[^>]*\bsrc=["\x27])([^"\x27]+)(["\x27])',
+            lambda m: f"{m.group(1)}{_rewrite(m.group(2))}{m.group(3)}",
+            markdown_content,
+            flags=re.IGNORECASE,
+        )
+        return markdown_content
+
+    def convert_with_pandoc(
+        self, docx_path: str, output_path: str, relative_image_paths: bool = True
+    ) -> Tuple[str, List[str]]:
         """使用Pandoc进行转换"""
         if not self.pandoc_available:
             raise RuntimeError("Pandoc不可用")
@@ -171,13 +205,18 @@ class EnhancedWordToMarkdownConverter:
         )
         
         markdown_content = self.process_math_equations(markdown_content)
+        markdown_content = self.normalize_image_paths(
+            markdown_content, self.output_dir, relative=relative_image_paths
+        )
         
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(markdown_content)
         
         return markdown_content, []
     
-    def convert_with_mammoth(self, docx_path: str, output_path: str) -> Tuple[str, List[str]]:
+    def convert_with_mammoth(
+        self, docx_path: str, output_path: str, relative_image_paths: bool = True
+    ) -> Tuple[str, List[str]]:
         """使用Mammoth进行转换"""
         self.output_dir = Path(output_path).parent
         self.image_dir = self.output_dir / "images"
@@ -207,7 +246,8 @@ class EnhancedWordToMarkdownConverter:
                 
                 self.image_counter += 1
                 
-                return {"src": f"images/{image_name}"}
+                src = f"images/{image_name}" if relative_image_paths else str(image_path.resolve())
+                return {"src": src}
             except Exception as e:
                 print(f"处理图片时出错: {e}")
                 return {"src": ""}
@@ -320,7 +360,13 @@ class EnhancedWordToMarkdownConverter:
         
         return html_content.strip()
     
-    def convert(self, input_path: str, output_path: str, use_pandoc: bool = True) -> Tuple[str, List[str]]:
+    def convert(
+        self,
+        input_path: str,
+        output_path: str,
+        use_pandoc: bool = True,
+        relative_image_paths: bool = True,
+    ) -> Tuple[str, List[str]]:
         """主转换方法"""
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"输入文件不存在: {input_path}")
@@ -329,12 +375,18 @@ class EnhancedWordToMarkdownConverter:
         
         if use_pandoc and self.pandoc_available:
             try:
-                return self.convert_with_pandoc(input_path, output_path)
+                return self.convert_with_pandoc(
+                    input_path, output_path, relative_image_paths=relative_image_paths
+                )
             except Exception as e:
                 print(f"Pandoc转换失败，切换到Mammoth: {e}")
-                return self.convert_with_mammoth(input_path, output_path)
+                return self.convert_with_mammoth(
+                    input_path, output_path, relative_image_paths=relative_image_paths
+                )
         else:
-            return self.convert_with_mammoth(input_path, output_path)
+            return self.convert_with_mammoth(
+                input_path, output_path, relative_image_paths=relative_image_paths
+            )
 
 
 class Word2MDConverter:
@@ -352,6 +404,7 @@ class Word2MDConverter:
         self.input_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar()
         self.use_pandoc_var = tk.BooleanVar(value=True)
+        self.relative_image_paths_var = tk.BooleanVar(value=True)
         self.batch_mode_var = tk.BooleanVar(value=False)
         self.batch_files = []
         
@@ -468,6 +521,12 @@ class Word2MDConverter:
             text=f"使用Pandoc ({pandoc_status})", 
             variable=self.use_pandoc_var,
             state=tk.NORMAL if self.converter.pandoc_available else tk.DISABLED
+        ).pack(side=tk.LEFT, padx=(0, 20))
+
+        ttk.Checkbutton(
+            options_frame,
+            text="图片使用相对路径",
+            variable=self.relative_image_paths_var,
         ).pack(side=tk.LEFT, padx=(0, 20))
         
         # 转换按钮
@@ -727,7 +786,8 @@ class Word2MDConverter:
             content, messages = self.converter.convert(
                 input_path, 
                 output_path, 
-                use_pandoc=self.use_pandoc_var.get()
+                use_pandoc=self.use_pandoc_var.get(),
+                relative_image_paths=self.relative_image_paths_var.get(),
             )
             
             self.root.after(0, self._single_conversion_complete, content, messages)
@@ -754,7 +814,8 @@ class Word2MDConverter:
                 content, messages = self.converter.convert(
                     input_path,
                     output_path,
-                    use_pandoc=self.use_pandoc_var.get()
+                    use_pandoc=self.use_pandoc_var.get(),
+                    relative_image_paths=self.relative_image_paths_var.get(),
                 )
                 
                 # 更新成功状态
